@@ -57,3 +57,8 @@ Configure os seguintes segredos em **Settings → Secrets and variables → Acti
 ## Licença
 
 Este projeto está licenciado sob a **Licença MIT** — veja o arquivo [LICENSE](LICENSE) para mais detalhes.
+
+## Autoria e Contato
+
+- **Autor:** Welles Matias de Abreu (© 2026 — Licença MIT)
+- **LinkedIn:** https://www.linkedin.com/in/welles-abreu

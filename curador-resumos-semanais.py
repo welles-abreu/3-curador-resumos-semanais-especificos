@@ -3,27 +3,53 @@ import requests
 import smtplib
 import ssl
 import os
+import sys
 import json
+import logging
 import urllib.parse
 import random
 import time
 from google import genai
 from google.genai import types
 from email.message import EmailMessage
-from datetime import datetime, timedelta
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 # ==========================================
-# CONFIGURAÇÕES DE API E VARIÁVEIS
+# CONFIGURAÇÕES DE LOGGING, API E VARIÁVEIS
 # ==========================================
-client = genai.Client(api_key=os.environ.get('GEMINI_API_KEY'))
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger(__name__)
 
-LINKEDIN_ACCESS_TOKEN = os.environ.get('LINKEDIN_ACCESS_TOKEN')
-LINKEDIN_URN_ID = os.environ.get('LINKEDIN_URN_ID') 
-SENHA_APP_GMAIL = os.environ.get('SENHA_APP_GMAIL')
+TZ_BRASIL = ZoneInfo("America/Sao_Paulo")
 
-EMAIL_REMETENTE = "wellesmatias@gmail.com"
-EMAIL_DESTINO = "wellesmatias@gmail.com"
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+LINKEDIN_ACCESS_TOKEN = os.environ.get("LINKEDIN_ACCESS_TOKEN")
+LINKEDIN_URN_ID = os.environ.get("LINKEDIN_URN_ID")
+SENHA_APP_GMAIL = os.environ.get("SENHA_APP_GMAIL")
+EMAIL_REMETENTE = os.environ.get("EMAIL_REMETENTE")
+EMAIL_DESTINO = os.environ.get("EMAIL_DESTINO")
 AGENT_NAME = "Curador Orçamentário"
+
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
+
+def validar_variaveis_ambiente():
+    """Valida que as variáveis de ambiente obrigatórias estão definidas."""
+    obrigatorias = {
+        "GEMINI_API_KEY": GEMINI_API_KEY,
+        "LINKEDIN_ACCESS_TOKEN": LINKEDIN_ACCESS_TOKEN,
+        "LINKEDIN_URN_ID": LINKEDIN_URN_ID,
+        "EMAIL_REMETENTE": EMAIL_REMETENTE,
+        "EMAIL_DESTINO": EMAIL_DESTINO,
+    }
+    ausentes = [nome for nome, valor in obrigatorias.items() if not valor]
+    if ausentes:
+        logger.error("Variáveis de ambiente obrigatórias ausentes: %s", ", ".join(ausentes))
+        sys.exit(1)
 
 # Arquivos de memória do agente
 ARQUIVO_HISTORICO_NOTICIAS = "historico_noticias.txt"
@@ -134,10 +160,10 @@ def buscar_noticias(termo, periodo="7d", limite=25):
 # CÉREBRO CURADOR (LLM) E REGRAS
 # ==========================================
 def criar_conteudo_do_dia():
-    dia_semana = datetime.now().weekday()
+    dia_semana = datetime.now(TZ_BRASIL).weekday()
     
     if dia_semana not in AGENDA:
-        print(f"Sem agendamento válido para o dia {dia_semana}.")
+        logger.warning("Sem agendamento válido para o dia %s.", dia_semana)
         return None
 
     config_dia = AGENDA[dia_semana]
@@ -207,7 +233,7 @@ def criar_conteudo_do_dia():
             
             tema_atual = dados_ia.get('tema_especifico', '').strip().lower()
             if any(tema_atual in t.lower() for t in historico_temas_gerados) and tentativa < 4:
-                print(f"Tentativa {tentativa+1}: Tema '{tema_atual}' já repetido. Refazendo...")
+                logger.info("Tentativa %d: Tema '%s' já repetido. Refazendo...", tentativa + 1, tema_atual)
                 time.sleep(2)
                 continue
                 
@@ -241,7 +267,7 @@ def criar_conteudo_do_dia():
                 "termo_amazon_limpo": termo_amz_cru
             }
         except Exception as e:
-            print(f"Erro na geração de conteúdo (Tentativa {tentativa+1}): {e}")
+            logger.error("Erro na geração de conteúdo (Tentativa %d): %s", tentativa + 1, e)
             time.sleep(2)
             
     return None
@@ -295,35 +321,57 @@ def publicar_e_notificar(conteudo):
         'X-Restli-Protocol-Version': '2.0.0'
     }
     
-    # Descomente a linha abaixo em ambiente de produção
-    res = requests.post("https://api.linkedin.com/v2/shares", headers=headers, json=body)
-    sucesso_linkedin = res.status_code in [200, 201]
-    
+    sucesso_linkedin = False
+    status_code_linkedin = None
+    status = "Erro desconhecido"
     try:
-        msg = EmailMessage()
-        status = "Sucesso" if sucesso_linkedin else f"Erro API {res.status_code} - {res.text}"
-        msg['Subject'] = f'Relatório Automação Curador: {conteudo["titulo"]} - {status}'
-        msg['From'] = EMAIL_REMETENTE
-        msg['To'] = EMAIL_DESTINO
-        msg.set_content(f"O script foi executado.\n\nConteúdo Postado:\n{texto_final}\n\nStatus Response: {status}")
+        res = requests.post("https://api.linkedin.com/v2/shares", headers=headers, json=body, timeout=30)
+        status_code_linkedin = res.status_code
+        res.raise_for_status()
+        sucesso_linkedin = True
+        status = "Sucesso"
+        logger.info("Publicação no LinkedIn realizada com sucesso. Status: %s", status_code_linkedin)
+    except requests.exceptions.HTTPError as erro_http:
+        resp_text = erro_http.response.text if erro_http.response is not None else ""
+        resp_code = erro_http.response.status_code if erro_http.response is not None else "N/A"
+        status = f"Erro API {resp_code} - {resp_text}"
+        logger.error("Erro HTTP ao publicar no LinkedIn: %s", status)
+    except requests.exceptions.RequestException as erro_req:
+        status = f"Erro de requisição: {erro_req}"
+        logger.error("Falha na requisição ao LinkedIn: %s", erro_req)
+
+    if not SENHA_APP_GMAIL:
+        logger.warning("SENHA_APP_GMAIL não configurada. O e-mail de notificação não será enviado.")
+    else:
+        try:
+            msg = EmailMessage()
+            msg['Subject'] = f'Relatório Automação Curador: {conteudo["titulo"]} - {status}'
+            msg['From'] = EMAIL_REMETENTE
+            msg['To'] = EMAIL_DESTINO
+            msg.set_content(f"O script foi executado.\n\nConteúdo Postado:\n{texto_final}\n\nStatus Response: {status}")
+            
+            contexto = ssl.create_default_context()
+            with smtplib.SMTP_SSL('smtp.gmail.com', 465, context=contexto) as smtp:
+                smtp.login(EMAIL_REMETENTE, SENHA_APP_GMAIL)
+                smtp.send_message(msg)
+            logger.info("E-mail de notificação enviado com sucesso.")
+        except Exception as erro_email:
+            logger.warning("Falha de conexão com Gmail: %s", erro_email)
         
-        contexto = ssl.create_default_context()
-        with smtplib.SMTP_SSL('smtp.gmail.com', 465, context=contexto) as smtp:
-            smtp.login(EMAIL_REMETENTE, SENHA_APP_GMAIL)
-            smtp.send_message(msg)
-    except Exception as erro_email:
-        print(f"⚠️ Aviso: Falha de conexão com Gmail: {erro_email}")
-        
-    print(f"Processo finalizado. Status LinkedIn: {res.status_code}")
+    logger.info("Processo finalizado. Status LinkedIn: %s", status_code_linkedin if status_code_linkedin is not None else status)
 
 if __name__ == "__main__":
+    validar_variaveis_ambiente()
+    if client is None:
+        client = genai.Client(api_key=GEMINI_API_KEY)
+
     dias_nome = ["Segunda", "Terça", "Quarta", "Quinta", "Sexta", "Sábado", "Domingo"]
-    hoje = datetime.now().weekday()
+    hoje = datetime.now(TZ_BRASIL).weekday()
     
-    print(f"Iniciando curadoria. Hoje é {dias_nome[hoje]}.")
+    logger.info("Iniciando curadoria. Hoje é %s.", dias_nome[hoje])
     conteudo = criar_conteudo_do_dia()
     
     if conteudo:
         publicar_e_notificar(conteudo)
     else:
-        print("Execução encerrada sem novas publicações.")
+        logger.info("Execução encerrada sem novas publicações.")

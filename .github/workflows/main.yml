@@ -10,13 +10,16 @@ on:
   schedule:
     - cron: '19 7 * * 0,4,6'
 
-# Concede permissão para o bot do GitHub alterar arquivos (necessário para salvar a memória)
-permissions:
-  contents: write
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   executar_curadoria:
     runs-on: ubuntu-latest
+    # Concede permissão para o bot do GitHub alterar arquivos (necessário para salvar a memória)
+    permissions:
+      contents: write
 
     steps:
       # 1. Puxa os arquivos do seu repositório para a máquina virtual
@@ -33,7 +36,7 @@ jobs:
       - name: Instalar dependências
         run: |
           python -m pip install --upgrade pip
-          pip install feedparser requests google-genai
+          pip install -r requirements.txt
 
       # 4. Executa o código Python puxando as chaves secretas do GitHub Secrets
       - name: Executar script de curadoria
@@ -41,6 +44,8 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           LINKEDIN_ACCESS_TOKEN: ${{ secrets.LINKEDIN_ACCESS_TOKEN }}
           LINKEDIN_URN_ID: ${{ secrets.LINKEDIN_URN_ID }}
+          EMAIL_REMETENTE: ${{ secrets.EMAIL_REMETENTE }}
+          EMAIL_DESTINO: ${{ secrets.EMAIL_DESTINO }}
           SENHA_APP_GMAIL: ${{ secrets.SENHA_APP_GMAIL }}
         run: python curador-resumos-semanais.py
 
@@ -52,11 +57,16 @@ jobs:
           
           # Garante que os arquivos existam mesmo nas primeiras execuções
           touch historico_noticias.txt
-          touch historico_imagens_semanal.txt
+          touch historico_imagens.txt
+          touch historico_temas_180dias.txt
           
           # Adiciona os arquivos ao Git
-          git add historico_noticias.txt
-          git add historico_imagens_semanal.txt
+          git add historico_noticias.txt historico_imagens.txt historico_temas_180dias.txt
           
-          # Faz o commit apenas se houver alterações. Ignora eventuais erros.
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Atualizando históricos de curadoria [Actions Bot]" && git push) || true
+          # Faz o commit apenas se houver alterações
+          if ! git diff --cached --quiet; then
+            git commit -m "Atualizando históricos de curadoria [Actions Bot]"
+            git push
+          else
+            echo "Nenhuma alteração nos históricos para commitar."
+          fi
